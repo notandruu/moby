@@ -9,6 +9,7 @@ import (
 	mounttypes "github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/v2/daemon/container"
 	volumesservice "github.com/moby/moby/v2/daemon/volume/service"
+	"github.com/moby/sys/mountinfo"
 )
 
 func (daemon *Daemon) prepareMountPoints(container *container.Container) error {
@@ -27,16 +28,31 @@ func (daemon *Daemon) prepareMountPoints(container *container.Container) error {
 			config.Layer = layer
 
 			if !alive {
-				// The overlay2 merged/ directory does not survive daemon
-				// shutdown; re-mount to get a valid path. safepath.Join (used
-				// for subpath mounts) calls filepath.EvalSymlinks on
-				// config.Source and fails with ENOENT if the path is stale.
-				// Balanced by the Unmount in removeMountPoints at deletion.
-				srcPath, err := layer.Mount("")
+				// The containerd snapshotter keeps the layer mounted across a
+				// daemon restart, but the mount does not survive a reboot.
+				// Only re-mount when the source is not mounted, so the
+				// container holds one mount for the one Unmount in
+				// removeMountPoints.
+				mounted, err := mountinfo.Mounted(config.Source)
 				if err != nil {
-					return err
+					log.G(context.TODO()).WithFields(log.Fields{
+						"container": container.ID,
+						"source":    config.Source,
+						"error":     err,
+					}).Debug("failed to check whether the image mount is mounted")
 				}
-				config.Source = srcPath
+				if !mounted {
+					// The overlay2 merged/ directory does not survive daemon
+					// shutdown; re-mount to get a valid path. safepath.Join (used
+					// for subpath mounts) calls filepath.EvalSymlinks on
+					// config.Source and fails with ENOENT if the path is stale.
+					// Balanced by the Unmount in removeMountPoints at deletion.
+					srcPath, err := layer.Mount("")
+					if err != nil {
+						return err
+					}
+					config.Source = srcPath
+				}
 			}
 		}
 

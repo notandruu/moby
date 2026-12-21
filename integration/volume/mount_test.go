@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/moby/moby/v2/internal/testutil/fakecontext"
 	"gotest.tools/v3/assert"
 	is "gotest.tools/v3/assert/cmp"
+	"gotest.tools/v3/poll"
 	"gotest.tools/v3/skip"
 )
 
@@ -502,4 +504,71 @@ func TestRunMountImageSubpathDaemonRestart(t *testing.T) {
 	assert.NilError(t, err, "exec failed after daemon restart")
 	assert.Assert(t, is.Equal(res.ExitCode, 0))
 	assert.Check(t, is.Contains(res.Stdout(), "busybox"))
+}
+
+// TestRunMountImageDaemonRestartRemove tests that removing a container with an
+// image mount leaves no mount behind after a daemon restart.
+// Regression test for: https://github.com/moby/moby/issues/50999
+func TestRunMountImageDaemonRestartRemove(t *testing.T) {
+	skip.If(t, testEnv.IsRemoteDaemon, "cannot start daemon on remote test run")
+	skip.If(t, testEnv.DaemonInfo.OSType == "windows", "image mounts not supported on Windows")
+	skip.If(t, testEnv.IsRootless, "cannot read the mounts of a rootless daemon")
+
+	t.Parallel()
+
+	ctx := testutil.StartSpan(baseContext, t)
+
+	d := daemon.New(t)
+	d.StartWithBusybox(ctx, t, "--iptables=false", "--ip6tables=false")
+	defer d.Stop(t)
+
+	apiClient := d.NewClientT(t)
+	defer apiClient.Close()
+
+	create, err := apiClient.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config: &containertypes.Config{
+			Image: "busybox",
+			Cmd:   []string{"ls", "/image/bin/busybox"},
+		},
+		HostConfig: &containertypes.HostConfig{
+			Mounts: []mount.Mount{{Type: mount.TypeImage, Source: "busybox:latest", Target: "/image"}},
+		},
+		NetworkingConfig: &network.NetworkingConfig{},
+		Name:             strings.ReplaceAll(t.Name(), "/", "_"),
+	})
+	assert.NilError(t, err)
+	ctrID := create.ID
+
+	run := func() {
+		t.Helper()
+		_, err := apiClient.ContainerStart(ctx, ctrID, client.ContainerStartOptions{})
+		assert.NilError(t, err)
+		poll.WaitOn(t, container.IsStopped(ctx, apiClient, ctrID))
+		inspect, err := apiClient.ContainerInspect(ctx, ctrID, client.ContainerInspectOptions{})
+		assert.NilError(t, err)
+		assert.Check(t, is.Equal(inspect.Container.State.ExitCode, 0), "the image mount should hold the image's content")
+	}
+
+	run()
+	d.Restart(t, "--iptables=false", "--ip6tables=false")
+	run()
+
+	_, err = apiClient.ContainerRemove(ctx, ctrID, client.ContainerRemoveOptions{})
+	assert.NilError(t, err)
+	assert.Check(t, is.Len(mountsUnder(t, d), 0), "a mount is left after removing the container")
+}
+
+// mountsUnder lists the mountpoints below the daemon's root in the daemon's
+// mount namespace.
+func mountsUnder(t *testing.T, d *daemon.Daemon) []string {
+	t.Helper()
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/mountinfo", d.Pid()))
+	assert.NilError(t, err)
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(line); len(f) > 4 && strings.HasPrefix(f[4], d.Root+string(filepath.Separator)) {
+			out = append(out, f[4])
+		}
+	}
+	return out
 }
